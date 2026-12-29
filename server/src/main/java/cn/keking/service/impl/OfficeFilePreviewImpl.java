@@ -18,11 +18,14 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.ui.Model;
+import org.springframework.util.CollectionUtils;
 import org.springframework.util.ObjectUtils;
 import org.springframework.util.StringUtils;
 
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -39,6 +42,9 @@ public class OfficeFilePreviewImpl implements FilePreview {
 
     // 用于处理回调的线程池
     private static final ExecutorService callbackExecutor = Executors.newFixedThreadPool(3);
+
+    private record PdfConversion(String sourceUrl, String outputPath) {}
+    private final Set<PdfConversion> activePdfConversions = ConcurrentHashMap.newKeySet();
 
     private final FileHandlerService fileHandlerService;
     private final OfficeToPdfService officeToPdfService;
@@ -75,11 +81,11 @@ public class OfficeFilePreviewImpl implements FilePreview {
         if (!officePreviewType.equalsIgnoreCase("html")) {
             if (ConfigConstants.getOfficeTypeWeb().equalsIgnoreCase("web")) {
                 if (suffix.equalsIgnoreCase("xlsx")) {
-                    model.addAttribute("pdfUrl", KkFileUtils.htmlEscape(url)); //特殊符号处理
+                    model.addAttribute("pdfUrl", url); //模板使用 ?js_string 按 JavaScript 字符串上下文转义
                     return XLSX_FILE_PREVIEW_PAGE;
                 }
                 if (suffix.equalsIgnoreCase("csv")) {
-                    model.addAttribute("csvUrl", KkFileUtils.htmlEscape(url));
+                    model.addAttribute("csvUrl", url);
                     return CSV_FILE_PREVIEW_PAGE;
                 }
             }
@@ -91,7 +97,10 @@ public class OfficeFilePreviewImpl implements FilePreview {
             if (!ObjectUtils.isEmpty(filePassword)) {
                 jiami = pdftojpgservice.hasEncryptedPdfCacheSimple(outFilePath);
             }
-            if (forceUpdatedCache || !fileHandlerService.listConvertedFiles().containsKey(cacheName) || !ConfigConstants.isCacheEnabled()) {
+            // PDF 预览与图片预览共用同一个 cacheName，PDF 预览转换完成后 cacheName 已在缓存中，但图片尚未生成，
+            // 因此图片缓存不存在时同样需要执行转换
+            if (forceUpdatedCache || !fileHandlerService.listConvertedFiles().containsKey(cacheName) || !ConfigConstants.isCacheEnabled()
+                    || !hasImageCache(outFilePath)) {
                 if (jiami) {
                     return getPreviewType(model, fileAttribute, officePreviewType, cacheName, outFilePath);
                 }
@@ -131,9 +140,33 @@ public class OfficeFilePreviewImpl implements FilePreview {
             }
         }
 
-        // 处理普通Office转PDF预览
-        return handleRegularOfficePreview(model, fileAttribute, fileName, forceUpdatedCache, cacheName, outFilePath,
-                isHtmlView, userToken, filePassword);
+        // Cover the download as well as conversion and cache publication. Duplicate requests
+        // can poll the existing waiting page without occupying another Office process.
+        PdfConversion conversion = null;
+        if (!isHtmlView && !fileAttribute.isCompressFile() && !forceUpdatedCache && !userToken
+                && !StringUtils.hasLength(filePassword) && !StringUtils.hasLength(fileAttribute.getKkProxyAuthorization())
+                && StringUtils.hasText(fileAttribute.getUrl()) && StringUtils.hasText(outFilePath)
+                && ConfigConstants.isCacheEnabled()) {
+            conversion = new PdfConversion(fileAttribute.getUrl(), outFilePath);
+            if (!activePdfConversions.add(conversion)) {
+                if (fileHandlerService.getConvertedFile(cacheName) != null) {
+                    model.addAttribute("pdfUrl", WebUtils.encodeFileName(cacheName));
+                    return PDF_FILE_PREVIEW_PAGE;
+                }
+                model.addAttribute("fileName", fileName);
+                model.addAttribute("time", ConfigConstants.getTime());
+                model.addAttribute("message", "文件正在转换中，请稍候...");
+                return WAITING_FILE_PREVIEW_PAGE;
+            }
+        }
+        try {
+            return handleRegularOfficePreview(model, fileAttribute, fileName, forceUpdatedCache, cacheName, outFilePath,
+                    isHtmlView, userToken, filePassword);
+        } finally {
+            if (conversion != null) {
+                activePdfConversions.remove(conversion);
+            }
+        }
     }
 
     /**
@@ -216,6 +249,14 @@ public class OfficeFilePreviewImpl implements FilePreview {
                 logger.error("Office转换后续处理失败: {}", filePath, e);
             }
         }, callbackExecutor);
+    }
+
+    /**
+     * 判断图片缓存是否存在（包含加密文档的图片缓存）
+     */
+    private boolean hasImageCache(String outFilePath) {
+        return pdftojpgservice.hasEncryptedPdfCacheSimple(outFilePath)
+                || !CollectionUtils.isEmpty(fileHandlerService.loadPdf2jpgCache(outFilePath));
     }
 
     /**

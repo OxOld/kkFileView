@@ -110,6 +110,72 @@ test('09 pdf preview', async ({ request }) => {
   expectAnyContains(body, ['图片预览', 'sample.pdf', 'pdf'], 'pdf preview');
 });
 
+test('pdf reports a failed download and can retry the same viewer URL', async ({ page }) => {
+  await page.route('**/getCorsFile?*', route => route.fulfill({ status: 404 }), { times: 1 });
+  const url = encodeURIComponent(b64(`${fixtureBase}/sample.pdf`));
+  await page.goto(`/onlinePreview?url=${url}&watermarkTxt=retry`);
+  const error = page.locator('#pdfError');
+  await expect(error).toContainText('加载失败');
+  const original = await page.locator('#pdfFrame').getAttribute('src');
+  await error.getByRole('button', { name: '重新加载' }).click();
+  await expect(page.frameLocator('#pdfFrame').locator('.page canvas').first()).toBeVisible();
+  await expect(page.locator('#pdfFrame')).toHaveAttribute('src', original!);
+  await expect(error).toBeHidden();
+});
+
+test('pdf offers retry for a stalled worker', async ({ page }) => {
+  await page.clock.install();
+  const worker = page.waitForRequest('**/pdf.worker.mjs*');
+  await page.route('**/pdf.worker.mjs*', () => {}, { times: 1 });
+  const url = encodeURIComponent(b64(`${fixtureBase}/sample.pdf`));
+  await page.goto(`/onlinePreview?url=${url}`, { waitUntil: 'domcontentloaded' });
+  await worker;
+  await page.clock.runFor(600);
+  await page.clock.fastForward(31_000);
+  await expect(page.locator('#pdfError')).toContainText('加载超时');
+  await page.getByRole('button', { name: '重新加载' }).click();
+  await expect(page.frameLocator('#pdfFrame').locator('.page canvas').first()).toBeVisible();
+  await expect(page.locator('#pdfError')).toBeHidden();
+});
+
+test('pdf clears an initialization timeout when the original viewer starts late', async ({ page }) => {
+  await page.clock.install();
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/pdfjs/web/viewer.mjs*', async route => {
+    await hold;
+    await route.continue();
+  });
+  const script = page.waitForRequest('**/pdfjs/web/viewer.mjs*');
+  const url = encodeURIComponent(b64(`${fixtureBase}/sample.pdf`));
+  await page.goto(`/onlinePreview?url=${url}`, { waitUntil: 'domcontentloaded' });
+  await script;
+  await page.clock.fastForward(31_000);
+  await expect(page.locator('#pdfError')).toContainText('加载超时');
+  release();
+  await expect(page.frameLocator('#pdfFrame').locator('.page canvas').first()).toBeVisible();
+  await expect(page.locator('#pdfError')).toBeHidden();
+});
+
+test('pdf does not time out while downloading after worker startup', async ({ page }) => {
+  await page.clock.install();
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/getCorsFile?*', async route => {
+    await hold;
+    await route.continue();
+  });
+  const download = page.waitForRequest('**/getCorsFile?*');
+  const url = encodeURIComponent(b64(`${fixtureBase}/sample.pdf`));
+  await page.goto(`/onlinePreview?url=${url}`, { waitUntil: 'domcontentloaded' });
+  await download;
+  await page.clock.runFor(600);
+  await page.clock.fastForward(60_000);
+  await expect(page.locator('#pdfError')).toBeHidden();
+  release();
+  await expect(page.frameLocator('#pdfFrame').locator('.page canvas').first()).toBeVisible();
+});
+
 test('10 docx preview', async ({ request }) => {
   const body = await openPreviewBody(request, `${fixtureBase}/sample.docx`, true);
   expectAnyContains(body, ['图片预览', 'sample.docx', 'office'], 'docx preview');
@@ -118,6 +184,18 @@ test('10 docx preview', async ({ request }) => {
 test('11 xlsx preview', async ({ request }) => {
   const body = await openPreviewBody(request, `${fixtureBase}/sample.xlsx`, true);
   expectAnyContains(body, ['sample.xlsx预览', 'xlsx', 'office'], 'xlsx preview');
+});
+
+test('xlsx renders formulas with undeclared formats and preserves explicit date formats', async ({ page }) => {
+  const file = b64(`${fixtureBase}/number-formats.xlsx`);
+  await page.goto(`/onlinePreview?url=${encodeURIComponent(file)}`);
+  await expect(page.locator('#button-area')).toBeVisible();
+  await expect(page.locator('#error-message')).toBeHidden();
+  const cells = await page.evaluate(() => {
+    const row = (window as any).luckysheet.getSheet().data[0];
+    return [row[1].f, row[1].m, row[2].m];
+  });
+  expect(cells).toEqual(['=A1', '45455', '7月16日']);
 });
 
 test('12 pptx preview', async ({ request }) => {
@@ -171,4 +249,68 @@ test('21 security: block 10.x host in getCorsFile', async ({ request }) => {
   const resp = await request.get(`/getCorsFile?urlPath=${encoded}`);
   const body = await resp.text();
   expect(body).toContain('不受信任');
+});
+
+test('22 pdf preview applies custom watermark settings', async ({ page }) => {
+  const query = new URLSearchParams({
+    url: b64(`${fixtureBase}/sample.pdf`),
+    watermarkTxt: 'Custom watermark',
+    watermarkXSpace: '37',
+    watermarkYSpace: '43',
+    watermarkFont: 'Courier New',
+    watermarkFontsize: '31px',
+    watermarkColor: 'rgb(1, 2, 3)',
+    watermarkAlpha: '0.65',
+    watermarkWidth: '100',
+    watermarkHeight: '77',
+    watermarkAngle: '17',
+  });
+
+  await page.goto(`/onlinePreview?${query.toString()}`);
+  const watermark = page.frameLocator('#pdfFrame').locator('.mask_div').first();
+  await expect(watermark).toHaveText('Custom watermark');
+
+  const style = await watermark.evaluate(element => ({
+    fontFamily: element.style.fontFamily,
+    fontSize: element.style.fontSize,
+    color: element.style.color,
+    opacity: element.style.opacity,
+    width: element.style.width,
+    height: element.style.height,
+    transform: element.style.transform,
+  }));
+  expect(style).toEqual({
+    fontFamily: '"Courier New"',
+    fontSize: '31px',
+    color: 'rgb(1, 2, 3)',
+    opacity: '0.65',
+    width: '100px',
+    height: '77px',
+    transform: 'rotate(-17deg)',
+  });
+
+  const positions = await page.frameLocator('#pdfFrame').locator('.mask_div').evaluateAll(elements =>
+    elements.map(element => ({
+      left: Number.parseFloat(element.style.left),
+      top: Number.parseFloat(element.style.top),
+    })),
+  );
+  const nextColumn = positions.find(position => position.left !== positions[0].left);
+  expect(positions[1].top - positions[0].top).toBe(120);
+  expect(nextColumn).toBeDefined();
+  expect(nextColumn!.left - positions[0].left).toBe(137);
+});
+
+test('pdf preview keeps document scripting disabled with old viewer preferences', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('pdfjs.preferences', JSON.stringify({ enableScripting: true }));
+  });
+  const file = encodeURIComponent(b64(`${fixtureBase}/sample.pdf`));
+  await page.goto(`/onlinePreview?url=${file}`);
+  const viewer = page.frameLocator('#pdfFrame');
+  await expect(viewer.locator('.page canvas').first()).toBeVisible();
+  const enabled = await viewer.locator('body').evaluate(() =>
+    (window as any).PDFViewerApplication.pdfViewer.enableScripting,
+  );
+  expect(enabled).toBe(false);
 });
